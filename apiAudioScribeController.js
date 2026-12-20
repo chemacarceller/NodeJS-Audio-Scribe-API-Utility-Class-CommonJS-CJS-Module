@@ -187,10 +187,14 @@ class ApiAudioScribeController {
 
                 const fileBuffer = await fs.promises.readFile(audioPath);
                 const formData = new FormData();
+
+                const cleanSpeaker00 = speaker00?.trim() || 'SPEAKER_00';
+                const cleanSpeaker01 = speaker01?.trim() || 'SPEAKER_01';
+
                 formData.append('file', new Blob([fileBuffer]), path.basename(audioPath));
-                formData.append('language', language);
-                formData.append('speaker00', speaker00);
-                formData.append('speaker01', speaker01);
+                formData.append('language', language || 'es');
+                formData.append('speaker00', cleanSpeaker00);
+                formData.append('speaker01', cleanSpeaker01);
 
                 const signal = AbortSignal.any([
                     abortController.signal,
@@ -248,14 +252,17 @@ class ApiAudioScribeController {
 
             if (job.aborted) return reject(new Error('ABORTED'));
 
+            const cleanSpeaker00 = speaker00?.trim() || 'SPEAKER_00';
+            const cleanSpeaker01 = speaker01?.trim() || 'SPEAKER_01';
+
             const pythonProcess = spawn(
                 ApiAudioScribeController.#PYTHON_PATH,
                 [
                     ApiAudioScribeController.#SCRIPT_PATH,
                     audioPath,
                     language,
-                    speaker00,
-                    speaker01
+                    cleanSpeaker00,
+                    cleanSpeaker01
                 ],
                 { env: { ...process.env, PYTHONIOENCODING: 'utf8' } }
             );
