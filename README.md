@@ -1,4 +1,4 @@
-# Javascript-Server-Audio-Scribe-API-Utility-Class-CommonJS-CJS-Module
+# NodeJS-Audio-Scribe-API-Utility-Class-CommonJS-CJS-Module
 
 # 🎙️ ApiAudioScribeController
 
