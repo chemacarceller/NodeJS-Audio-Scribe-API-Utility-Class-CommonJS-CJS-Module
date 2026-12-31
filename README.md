@@ -1,595 +1,619 @@
 # NodeJS-Audio-Scribe-API-Utility-Class-CommonJS-CJS-Module
 
-# 🎙️ ApiAudioScribeController
+# 🎙️ AudioScribe REST API
 
-Node.js (CommonJS) controller designed to manage audio uploads, sequential GPU task queuing, speaker-diarized transcription (WhisperX), and automatic temporary file cleanup.
+An asynchronous Node.js + Express REST API designed to handle audio file uploads and GPU-accelerated speech-to-text transcription with speaker diarization. 
 
----
-
-## 📋 Table of Contents
-
-- [Key Features](#-key-features)
-- [Architecture & Workflow](#-architecture--workflow)
-- [Requirements & Environment Variables](#-requirements--environment-variables)
-- [Lifecycle & Initialization](#-lifecycle--initialization)
-- [API Endpoints](#-api-endpoints)
-  - [1. Upload Audio File](#1-upload-audio-file-uploadaudiofile)
-  - [2. Transcribe Audio](#2-transcribe-audio-transcribe)
-  - [3. Get Queue Status](#3-get-queue-status-getstatus)
-  - [4. Abort Transcription](#4-abort-transcription-aborttranscription)
-- [Execution Modes](#-execution-modes)
-- [Error Handling & HTTP Status Codes](#-error-handling--http-status-codes)
-- [Express Integration Example](#-express-integration-example)
+It uses an in-memory FIFO job queue and a polling architecture (`HTTP 202 Accepted`) to prevent HTTP 504 Gateway Timeouts on long audio recordings. It supports two execution backends: a local Python subprocess or a remote FastAPI microservice.
 
 ---
 
 ## ✨ Key Features
 
-* **Sequential GPU Queue (`#queue`):** Ensures only one audio file is processed at a time to prevent GPU Out-Of-Memory (OOM) crashes.
-* **Dual Execution Mode:** Supports local execution via a Python child process (`spawn`) or HTTP requests to a dedicated **FastAPI** microservice with automatic retries.
-* **Real-Time Job Cancellation:** Allows aborting queued or running jobs by killing the active Python process (`SIGKILL`) or aborting the `fetch` request (`AbortController`).
-* **Dialogue Formatting:** Automatically groups consecutive segments from the same speaker into a clean, timestamped script (`[MM:SS]` or `[HH:MM:SS]`).
-* **Automated Storage Cleanup:** Deletes temporary audio files immediately after completion or cancellation, plus runs an hourly garbage collector for orphaned files older than 24 hours.
+* **Asynchronous Job Queue:** Processes audio files sequentially via an internal promise queue (up to 10 concurrent/queued jobs) so the server stays responsive.
+* **Dual Execution Mode:** Seamlessly switch between spawning a local Python script (`./.venv/bin/python`) or sending requests to an external FastAPI container.
+* **Speaker Diarization Formatting:** Automatically maps speaker tags (`SPEAKER_00`, `SPEAKER_01`) to custom names and formats segments into readable dialogue with timestamps.
+* **Job Cancellation:** Supports aborting both queued and actively running jobs (`SIGKILL` for local processes or `AbortController` for HTTP requests).
+* **Automatic Cleanup:** Deletes processed audio files immediately after completion/abortion, purges expired job results from memory after 30 minutes, and removes orphaned uploads older than 24 hours.
 
 ---
 
-## 🔄 Architecture & Workflow
+## 🏗️ Architecture & Workflow
 
-```text
-[Client] ──(1. POST /upload)──▶ [Multer] ──▶ Saves to ./uploads/
-[Client] ──(2. POST /transcribe)──▶ [GPU Queue (#enqueue)]
-                                            │
-                        ┌───────────────────┴───────────────────┐
-                        ▼ (Local Mode)                          ▼ (FastAPI Mode)
-             [Python WhisperX Subprocess]            [HTTP POST to SPARK_WHISPER_URL]
-                        │                                       │
-                        └───────────────────┬───────────────────┘
-                                            ▼
-                           [Speaker Dialogue Formatting]
-                                            │
-                                            ▼
-                        [JSON Response + Temp File Deletion]
+To prevent reverse proxies (like Nginx or Cloudflare) from dropping long-running HTTP connections with a `504 Gateway Timeout`, the API decouples file ingestion from GPU processing using a **3-step asynchronous polling pattern**:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client
+    participant API as Node.js Express API
+    participant Queue as In-Memory FIFO Queue
+    participant Worker as Python Script / FastAPI
+
+    Note over Client, API: Step 1: File Upload
+    Client->>API: POST /upload-audio (multipart/form-data)
+    API-->>Client: 200 OK { filename }
+
+    Note over Client, Queue: Step 2: Job Enqueuing
+    Client->>API: POST /transcribe { filename, language, speakers }
+    API->>Queue: Push job (status: "queued")
+    API-->>Client: 202 Accepted { jobId, queuePosition }
+
+    Note over Queue, Worker: Background Processing
+    Queue->>Worker: Execute next job in line (status: "processing")
+    
+    Note over Client, API: Step 3: Status Polling
+    loop Every few seconds
+        Client->>API: GET /status/:jobId
+        API-->>Client: 200 OK { status: "queued" | "processing" }
+    end
+
+    Worker-->>Queue: Return JSON segments
+    Queue->>API: Format dialogue & delete temp audio file
+    Client->>API: GET /status/:jobId
+    API-->>Client: 200 OK { status: "completed", transcription, raw }
 ```
 
----
-
-## ⚙️ Requirements & Environment Variables
-
-### Node.js Dependencies
-* `multer` (handles `multipart/form-data` file uploads).
-* Node.js **v20+** (required for native `fetch`, `FormData`, `Blob`, and `AbortSignal.any`).
-
-### Environment Variables (`.env`)
-
-| Variable | Required | Description | Example |
-| :--- | :---: | :--- | :--- |
-| `TRANSCRIPTION_MODE` | No | Defines the execution engine. Set to `'FastAPI'` to use the remote REST API; otherwise, runs the local Python script. | `FastAPI` or `Local` |
-| `HF_TOKEN` | If `Local` | **Hugging Face** access token inherited by `transcribe.py` via `process.env` to load `pyannote.audio` speaker diarization models. | `hf_aBcDeFgHiJkLmNoPqRsTuVwXyZ` |
-| `SPARK_WHISPER_URL` | If `FastAPI` | Full endpoint URL for the FastAPI transcription container. | `http://localhost:8000/transcribe` |
-| `SPARK_API_KEY` | If `FastAPI` | Authentication key sent via the `X-API-Key` header. | `sk-12345abcde...` |
-
-
-### Internal Static Paths (Local Mode)
-* **Upload directory:** `./uploads`
-* **Python virtual environment:** `./.venv/bin/python`
-* **Transcription script:** `python/transcribe.py`
+### Lifecycle Breakdown
+1. **Upload (`POST /upload-audio`):** Multer validates the MIME type/extension and streams the audio file (up to 100 MB) into `uploads/`, returning a unique server-generated `filename`.
+2. **Enqueue (`POST /transcribe`):** The server registers a UUID-backed job in memory (`#jobs` Map), appends the task to the sequential promise chain (`#queue`), and immediately replies with `202 Accepted` and a `jobId`.
+3. **Background Execution & Polling (`GET /status/:jobId`):** While the worker processes one audio file at a time (either via child process `spawn` or `fetch` with automatic retries to FastAPI), the client polls the status endpoint. Once finished, the temporary audio file is unlinked from disk and the formatted result remains cached in memory for **30 minutes**.
 
 ---
 
-## 🚀 Lifecycle & Initialization
+## 💻 Client Integration Example (JavaScript `fetch`)
 
-When the class is loaded by Node.js for the first time, two `static { ... }` blocks execute sequentially:
-
-1. **Directory Check:** Verifies whether `./uploads` exists and creates it recursively if missing.
-2. **Initial & Scheduled Cleanup:** Runs `#cleanOldUploads(24)` on startup and sets an hourly interval (`.unref()` so it does not keep the Node.js event loop alive) to delete files older than 24 hours.
-
----
-
-## 🔌 API Endpoints
-
-All public methods are bound in the `constructor` so they can be passed directly as Express route handlers.
-
-### 1. Upload Audio File (`uploadAudioFile`)
-
-Validates and stores the uploaded audio file on disk.
-
-* **Form-Data Field:** `audioFile`
-* **Allowed Formats:** `.mp3`, `.wav`, `.m4a`, `.ogg`, `.webm`, `.flac`, `.aac`, `.mp4` (or any `audio/*` MIME type).
-* **Max File Size:** `100 MB`.
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "message": "Audio uploaded successfully",
-    "filename": "1715000000000-123456789.mp3"
-  }
-  ```
-
----
-
-### 2. Transcribe Audio (`transcribe`)
-
-Queues the uploaded file, executes WhisperX, and returns the formatted speaker dialogue alongside the raw JSON output.
-
-* **Request Body (`application/json`):**
-  ```json
-  {
-    "filename": "1715000000000-123456789.mp3"
-  }
-  ```
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "transcription": "[00:00] SPEAKER_00 : Hello, how are you?\n[00:04] SPEAKER_01 : Doing great, thanks.\n",
-    "raw": {
-      "segments": [ ... ]
-    }
-  }
-  ```
-
----
-
-### 3. Get Queue Status (`getStatus`)
-
-Returns the filename currently being processed on the GPU.
-
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "activeFile": "1715000000000-123456789.mp3"
-  }
-  ```
-  *(Returns `null` if the GPU is idle).*
-
----
-
-### 4. Abort Transcription (`abortTranscription`)
-
-Cancels a queued job or immediately terminates an active transcription, removing the temporary audio file.
-
-* **Request Body (`application/json`):**
-  ```json
-  {
-    "filename": "1715000000000-123456789.mp3"
-  }
-  ```
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Transcription aborted."
-  }
-  ```
-
----
-
-## ⚙️ Execution Modes
-
-### Local Mode (Default)
-* Spawns a child process using `child_process.spawn` running `./.venv/bin/python python/transcribe.py <audio_path>`.
-* Enforces `PYTHONIOENCODING=utf8` to prevent character encoding issues.
-* Safely extracts the JSON payload from `stdout`, ignoring any surrounding warning logs emitted by PyTorch or WhisperX.
-
-### FastAPI Mode (`TRANSCRIPTION_MODE=FastAPI`)
-* Sends the audio file via native `fetch` and `FormData` to `SPARK_WHISPER_URL`.
-* **Timeout:** 5 minutes (`300000 ms`).
-* **Fault Tolerance:** Automatically retries up to **3 times** with a **5-second** delay upon transient network errors (`EPIPE`, `ECONNREFUSED`, `ECONNRESET`).
-
----
-
-## 🚨 Error Handling & HTTP Status Codes
-
-| HTTP Status | Meaning | Common Cause |
-| :---: | :--- | :--- |
-| **`400`** | Bad Request | Missing file, unsupported audio format, file >100 MB, or missing `filename` in request body. |
-| **`404`** | Not Found | Audio file not found in `./uploads` or no active/queued job matches the provided `filename`. |
-| **`499`** | Client Closed Request | Transcription was aborted by the user (`/abort`) or timed out. |
-| **`500`** | Internal Server Error | Python script failure, malformed JSON output, or unexpected runtime error. |
-| **`503`** | Service Unavailable | FastAPI container remained unreachable after 3 retry attempts (`retryable: true`). |
-
----
-
-## 💻 Express Integration Example
+Below is a complete frontend/client example showing how to upload an audio file, enqueue the transcription job, and poll `/status/:jobId` until completion:
 
 ```javascript
-const express = require('express');
-const ApiAudioScribeController = require('./controllers/ApiAudioScribeController');
+async function transcribeAudio(file, options = {}) {
+  const {
+    baseUrl = 'http://localhost:3000',
+    language = 'en',
+    speaker00 = 'Interviewer',
+    speaker01 = 'Guest',
+    pollIntervalMs = 3000
+  } = options;
 
-const app = express();
-app.use(express.json());
+  // 1. Upload the audio file
+  const formData = new FormData();
+  formData.append('audioFile', file);
 
-const audioController = new ApiAudioScribeController();
+  const uploadRes = await fetch(`${baseUrl}/upload-audio`, {
+    method: 'POST',
+    body: formData
+  });
+  if (!uploadRes.ok) throw new Error((await uploadRes.json()).error || 'Upload failed');
+  const { filename } = await uploadRes.json();
 
-app.get('/api/audio/status', audioController.getStatus);
-app.post('/api/audio/upload', audioController.uploadAudioFile);
-app.post('/api/audio/transcribe', audioController.transcribe);
-app.post('/api/audio/abort', audioController.abortTranscription);
+  // 2. Enqueue the transcription job
+  const startRes = await fetch(`${baseUrl}/transcribe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename, language, speaker00, speaker01 })
+  });
+  if (!startRes.ok) throw new Error((await startRes.json()).error || 'Failed to start job');
+  const { jobId } = await startRes.json();
 
-app.listen(3000, () => {
-    console.log('Server running at http://localhost:3000');
+  // 3. Poll for job status until completed, failed, or aborted
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+
+    const statusRes = await fetch(`${baseUrl}/status/${jobId}`);
+    if (!statusRes.ok) throw new Error((await statusRes.json()).error || 'Status check failed');
+
+    const data = await statusRes.json();
+
+    if (data.status === 'completed') {
+      return {
+        transcription: data.transcription,
+        raw: data.raw
+      };
+    }
+
+    if (data.status === 'failed') {
+      throw new Error(data.error || 'Transcription failed');
+    }
+
+    if (data.status === 'aborted') {
+      throw new Error('Transcription was aborted');
+    }
+
+    console.log(`Status: ${data.status} | Queue position: ${data.queuePosition}`);
+  }
+}
+
+// Usage with an <input type="file" id="audioInput" />
+document.getElementById('audioInput')?.addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  try {
+    const result = await transcribeAudio(file, { language: 'en' });
+    console.log('Formatted Dialogue:\n', result.transcription);
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
 });
 ```
 
-## 📊 Sequence Diagrams
+---
 
-### 1. Full Workflow: Upload & Transcription
+## ⚙️ Environment Variables
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client
-    participant API as ApiAudioScribeController
-    participant Disk as ./uploads/
-    participant Queue as GPU Queue (#queue)
-    participant Engine as WhisperX (Python / FastAPI)
+Create a `.env` file in your project root and configure the following variables depending on your execution mode:
 
-    Client->>API: POST /api/audio/upload (audioFile)
-    API->>Disk: Saves file with unique filename
-    API-->>Client: 200 OK { filename: "17150000-audio.mp3" }
+| Variable | Required | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `TRANSCRIPTION_MODE` | No | `Local` | Set to `FastAPI` to use the remote HTTP microservice. Any other value spawns the local Python script. |
+| `SPARK_WHISPER_URL` | If `FastAPI` | - | Full endpoint URL of your FastAPI Whisper service (e.g., `http://localhost:8000/transcribe`). |
+| `SPARK_API_KEY` | If `FastAPI` | - | API key sent in the `X-API-Key` header when calling the FastAPI service. |
 
-    Client->>API: POST /api/audio/transcribe { filename }
-    API->>Disk: Verifies file exists
-    API->>Queue: Enqueues job (#enqueue)
-    activate Queue
-    Queue->>Engine: Runs transcription (spawn or fetch)
-    activate Engine
-    Engine-->>Queue: Returns JSON with segments & speakers
-    deactivate Engine
-    Queue-->>API: Releases GPU (#activeFile = null)
-    deactivate Queue
-
-    API->>API: Formats dialogue by speaker
-    API->>Disk: Deletes temporary file (finally)
-    API-->>Client: 200 OK { success: true, transcription, raw }
-```
-
-### 2. Cancellation Workflow (`abortTranscription`)
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client
-    participant API as ApiAudioScribeController
-    participant Engine as Active Process (Python / Fetch)
-    participant Disk as ./uploads/
-
-    Note over Client,Engine: Transcription is currently running or queued
-    Client->>API: POST /api/audio/abort { filename }
-    API->>API: Sets job.aborted = true
-    API->>Engine: Sends SIGKILL / AbortController.abort()
-    Engine--xAPI: Halts execution (Error: ABORTED)
-    API->>Disk: Deletes temporary file
-    API-->>Client: 200 OK { success: true, message: "Transcription aborted." }
-    API-->>Client: (Original /transcribe request) 499 Client Closed Request
-```
+### Local Mode Requirements
+If `TRANSCRIPTION_MODE` is not set to `FastAPI`, the controller expects:
+* A Python virtual environment at `./.venv/bin/python`.
+* A transcription script at `python/transcribe.py` that accepts positional arguments: `<audioPath> <language> <speaker00> <speaker01>` and prints a valid JSON object containing a `segments` array to `stdout`.
 
 ---
 
-## 🧪 `curl` Request Examples
+## 🚀 API Endpoints
 
-### 1. Upload an audio file
+### 1. Upload Audio File
+Uploads an audio file to the server's temporary `uploads/` directory.
+
+* **Endpoint:** `POST /upload-audio`
+* **Content-Type:** `multipart/form-data`
+* **Form Field:** `audioFile` (Max size: **100 MB**)
+* **Allowed Formats:** `.mp3`, `.wav`, `.m4a`, `.ogg`, `.webm`, `.flac`, `.aac`, `.mp4` (or valid `audio/*` MIME types)
+
+#### Example Request (`cURL`)
 ```bash
-curl -X POST http://localhost:3000/api/audio/upload \
-  -F "audioFile=@/path/to/your/recording.mp3"
+curl -X POST http://localhost:3000/upload-audio \
+  -F "audioFile=@/path/to/interview.mp3"
 ```
 
-### 2. Start transcription
-*(Replace `filename` with the one returned in the previous step)*
+#### Responses
+* **200 OK**
+```json
+{
+  "message": "Audio uploaded successfully",
+  "filename": "1767204300123-482910482.mp3"
+}
+```
+* **400 Bad Request:** Invalid file type, file too large (>100 MB), or missing `audioFile` field.
+
+---
+
+### 2. Start Transcription Job
+Enqueues an uploaded audio file for asynchronous transcription.
+
+* **Endpoint:** `POST /transcribe`
+* **Content-Type:** `application/json`
+
+#### Request Body
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `filename` | `string` | **Yes** | - | The `filename` returned by `/upload-audio`. |
+| `language` | `string` | No | `"es"` | ISO language code. Allowed values: `es`, `en`, `de`, `fr`. |
+| `speaker00` | `string` | No | `"SPEAKER_00"` | Custom label for the first speaker (max 50 chars). |
+| `speaker01` | `string` | No | `"SPEAKER_01"` | Custom label for the second speaker (max 50 chars). |
+
+#### Example Request (`cURL`)
 ```bash
-curl -X POST http://localhost:3000/api/audio/transcribe \
+curl -X POST http://localhost:3000/transcribe \
   -H "Content-Type: application/json" \
-  -d '{"filename": "1715000000000-123456789.mp3"}'
+  -d '{
+    "filename": "1767204300123-482910482.mp3",
+    "language": "en",
+    "speaker00": "Interviewer",
+    "speaker01": "Guest"
+  }'
 ```
 
-### 3. Check current GPU queue status
-```bash
-curl -X GET http://localhost:3000/api/audio/status
+#### Responses
+* **202 Accepted**
+```json
+{
+  "success": true,
+  "jobId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "queued",
+  "queuePosition": 1
+}
 ```
-
-### 4. Abort a queued or running transcription
-```bash
-curl -X POST http://localhost:3000/api/audio/abort \
-  -H "Content-Type: application/json" \
-  -d '{"filename": "1715000000000-123456789.mp3"}'
-```
-
-
-
-
-===========================================================================================
-
-
-
-
----
-# 🎙️ ApiAudioScribeController
-
-Controlador en Node.js (CommonJS) diseñado para gestionar la subida, encolado secuencial en GPU, transcripción con diarización de hablantes (WhisperX) y limpieza automática de archivos de audio.
+* **400 Bad Request:** `filename` missing from body.
+* **404 Not Found:** Audio file not found on the server.
+* **429 Too Many Requests:** Queue has reached its limit of 10 pending/active jobs.
 
 ---
 
-## 📋 Tabla de Contenidos
+### 3. Check Job or Queue Status
+Polls the progress of a specific transcription job or retrieves general queue metrics.
 
-- [Características Principales](#-características-principales)
-- [Arquitectura y Flujo de Trabajo](#-arquitectura-y-flujo-de-trabajo)
-- [Requisitos y Variables de Entorno](#-requisitos-y-variables-de-entorno)
-- [Ciclo de Vida e Inicialización](#-ciclo-de-vida-e-inicialización)
-- [Endpoints de la API](#-endpoints-de-la-api)
-  - [1. Subir archivo de audio](#1-subir-archivo-de-audio-uploadaudiofile)
-  - [2. Transcribir audio](#2-transcribir-audio-transcribe)
-  - [3. Consultar estado](#3-consultar-estado-getstatus)
-  - [4. Cancelar transcripción](#4-cancelar-transcripción-aborttranscription)
-- [Modos de Ejecución](#-modos-de-ejecución)
-- [Gestión de Errores y Códigos HTTP](#-gestión-de-errores-y-códigos-http)
-- [Ejemplo de Integración con Express](#-ejemplo-de-integración-con-express)
+* **Endpoint:** `GET /status/:jobId?` *(also accepts `?jobId=...` as a query parameter)*
+
+#### Example Request (Specific Job)
+```bash
+curl http://localhost:3000/status/550e8400-e29b-41d4-a716-446655440000
+```
+
+#### Responses
+* **200 OK (Queued / Processing)**
+```json
+{
+  "jobId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "processing",
+  "queuePosition": 0
+}
+```
+* **200 OK (Completed)**
+```json
+{
+  "jobId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "completed",
+  "queuePosition": 0,
+  "transcription": "[00:00] Interviewer : Welcome to the show.\n[00:03] Guest : Thanks for having me!\n",
+  "raw": {
+    "segments": [
+      { "start": 0.0, "end": 2.8, "speaker": "SPEAKER_00", "text": "Welcome to the show." },
+      { "start": 3.1, "end": 5.0, "speaker": "SPEAKER_01", "text": "Thanks for having me!" }
+    ]
+  }
+}
+```
+* **200 OK (Failed)**
+```json
+{
+  "jobId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "failed",
+  "queuePosition": 0,
+  "error": "The transcription service is temporarily unavailable. Please try again.",
+  "retryable": true
+}
+```
+* **200 OK (Global Queue Status - No `jobId` provided)**
+```json
+{
+  "activeFile": "1767204300123-482910482.mp3",
+  "pendingJobs": 2
+}
+```
+* **404 Not Found:** Job ID does not exist or has expired (TTL: 30 minutes after completion).
+
+---
+
+### 4. Abort Transcription Job
+Cancels a queued job or terminates an actively running transcription.
+
+* **Endpoint:** `POST /abort`
+* **Content-Type:** `application/json`
+
+#### Request Body
+Provide either `jobId` *(preferred)* or `filename`:
+```json
+{
+  "jobId": "550e8400-e29b-41d4-a716-446655440000"
+}
+```
+
+#### Responses
+* **200 OK**
+```json
+{
+  "success": true,
+  "message": "Transcription aborted."
+}
+```
+* **404 Not Found:** No active or queued job matching the provided identifier.
+
+
+
+========================================================================================
+
+
+
+# 🎙️ AudioScribe REST API
+
+API REST asíncrona desarrollada en Node.js y Express para la subida de archivos de audio y su transcripción acelerada por GPU con diarización de hablantes.
+
+Implementa una cola de trabajos en memoria (FIFO) y un patrón de consulta por *polling* (`HTTP 202 Accepted`) para evitar errores de tiempo de espera (`504 Gateway Timeout`) en audios de larga duración. Soporta dos modos de ejecución: un subproceso local en Python o un microservicio externo en FastAPI.
 
 ---
 
 ## ✨ Características Principales
 
-* **Cola Secuencial en GPU (`#queue`):** Garantiza que solo se procese un archivo de audio a la vez para evitar desbordamientos de memoria (OOM) en la GPU.
-* **Modo Dual de Transcripción:** Soporta ejecución local mediante un subproceso de Python (`spawn`) o peticiones HTTP a un microservicio externo en **FastAPI** con reintentos automáticos.
-* **Cancelación en Tiempo Real:** Permite abortar tareas tanto en cola como en plena ejecución, matando el proceso hijo (`SIGKILL`) o abortando la petición `fetch` (`AbortController`).
-* **Diarización Formateada:** Agrupa automáticamente los segmentos consecutivos de un mismo hablante en un guion limpio con marcas de tiempo (`[MM:SS]` o `[HH:MM:SS]`).
-* **Autolimpieza de Almacenamiento:** Elimina archivos temporales inmediatamente tras completar o cancelar una transcripción, además de ejecutar un *garbage collector* cada hora para archivos huérfanos de más de 24 horas.
+* **Cola de Trabajos Asíncrona:** Procesa los audios de forma secuencial mediante una cola interna de promesas (máximo 10 trabajos activos/en cola) sin bloquear el servidor.
+* **Modo Dual de Ejecución:** Alterna fácilmente entre ejecutar un script local de Python (`./.venv/bin/python`) o enviar las peticiones a un contenedor FastAPI remoto.
+* **Formateo de Diálogo y Hablantes:** Asigna nombres personalizados a las etiquetas de hablantes (`SPEAKER_00`, `SPEAKER_01`) y formatea la salida con marcas de tiempo.
+* **Cancelación en Tiempo Real:** Permite abortar trabajos tanto en cola como en ejecución (`SIGKILL` para procesos locales o `AbortController` para peticiones HTTP).
+* **Limpieza Automática:** Elimina los archivos temporales al finalizar o cancelar un trabajo, purga los resultados en memoria tras 30 minutos y borra archivos huérfanos con más de 24 horas de antigüedad.
 
 ---
 
-## 🔄 Arquitectura y Flujo de Trabajo
+## 🏗️ Arquitectura y Flujo de Ejecución
 
-```text
-[Cliente] ──(1. POST /upload)──▶ [Multer] ──▶ Guarda en ./uploads/
-[Cliente] ──(2. POST /transcribe)──▶ [Cola GPU (#enqueue)]
-                                            │
-                        ┌───────────────────┴───────────────────┐
-                        ▼ (Modo Local)                          ▼ (Modo FastAPI)
-             [Subproceso Python WhisperX]            [HTTP POST a SPARK_WHISPER_URL]
-                        │                                       │
-                        └───────────────────┬───────────────────┘
-                                            ▼
-                           [Formateo de Diálogo por Hablante]
-                                            │
-                                            ▼
-                        [Respuesta JSON + Borrado de Archivo]
+Para evitar que los proxies inversos (como Nginx o Cloudflare) corten conexiones HTTP de larga duración con un error `504 Gateway Timeout`, la API desacopla la subida del archivo del procesamiento en GPU mediante un **flujo asíncrono de 3 pasos con *polling***:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Cliente
+    participant API as Node.js Express API
+    participant Cola as Cola FIFO en Memoria
+    participant Worker as Script Python / FastAPI
+
+    Note over Cliente, API: Paso 1: Subida de archivo
+    Cliente->>API: POST /upload-audio (multipart/form-data)
+    API-->>Cliente: 200 OK { filename }
+
+    Note over Cliente, Cola: Paso 2: Encolado del trabajo
+    Cliente->>API: POST /transcribe { filename, language, speakers }
+    API->>Cola: Añade trabajo (status: "queued")
+    API-->>Cliente: 202 Accepted { jobId, queuePosition }
+
+    Note over Cola, Worker: Procesamiento en segundo plano
+    Cola->>Worker: Ejecuta el siguiente turno (status: "processing")
+    
+    Note over Cliente, API: Paso 3: Consulta de estado (Polling)
+    loop Cada pocos segundos
+        Cliente->>API: GET /status/:jobId
+        API-->>Cliente: 200 OK { status: "queued" | "processing" }
+    end
+
+    Worker-->>Cola: Devuelve segmentos en JSON
+    Cola->>API: Formatea diálogo y borra audio temporal
+    Cliente->>API: GET /status/:jobId
+    API-->>Cliente: 200 OK { status: "completed", transcription, raw }
 ```
 
----
-
-## ⚙️ Requisitos y Variables de Entorno
-
-### Dependencias de Node.js
-* `multer` (gestión de subida de archivos `multipart/form-data`).
-* Node.js **v20+** (requerido para `fetch`, `FormData`, `Blob` y `AbortSignal.any` nativos).
-
-### Variables de Entorno (`.env`)
-
-| Variable | Obligatoria | Descripción | Ejemplo |
-| :--- | :---: | :--- | :--- |
-| `TRANSCRIPTION_MODE` | No | Define el motor de ejecución. Si es `'FastAPI'`, usa el endpoint remoto; de lo contrario, ejecuta el script local en Python. | `FastAPI` o `Local` |
-| `HF_TOKEN` | Si `Local` | Token de acceso de **Hugging Face** heredado por `transcribe.py` (`process.env`) para ejecutar los modelos de diarización (`pyannote.audio`). | `hf_aBcDeFgHiJkLmNoPqRsTuVwXyZ` |
-| `SPARK_WHISPER_URL` | Si `FastAPI` | URL completa del endpoint de transcripción en el contenedor FastAPI. | `http://localhost:8000/transcribe` |
-| `SPARK_API_KEY` | Si `FastAPI` | Clave de autenticación enviada en la cabecera `X-API-Key`. | `sk-12345abcde...` |
-
-
-### Rutas Estáticas Internas (Modo Local)
-* **Directorio temporal:** `./uploads`
-* **Entorno virtual Python:** `./.venv/bin/python`
-* **Script de transcripción:** `python/transcribe.py`
+### Desglose del Ciclo de Vida
+1. **Subida (`POST /upload-audio`):** Multer valida la extensión/MIME y guarda el audio (máx. 100 MB) en `uploads/`, devolviendo un `filename` único generado por el servidor.
+2. **Encolado (`POST /transcribe`):** El servidor registra el trabajo con un UUID en memoria (`Map #jobs`), encadena la tarea en la cola secuencial de promesas (`#queue`) y responde al instante con `202 Accepted` y su `jobId`.
+3. **Procesamiento y *Polling* (`GET /status/:jobId`):** Mientras el *worker* procesa los audios de uno en uno (mediante `spawn` local o `fetch` con reintentos hacia FastAPI), el cliente consulta periódicamente el estado. Al terminar, el archivo temporal se elimina del disco y el resultado permanece en memoria durante **30 minutos**.
 
 ---
 
-## 🚀 Ciclo de Vida e Inicialización
+## 💻 Ejemplo de Integración en Cliente (JavaScript `fetch`)
 
-Al importar la clase por primera vez, se ejecutan dos bloques `static { ... }` en orden secuencial:
-
-1. **Verificación de directorio:** Comprueba si existe `./uploads`; si no existe, lo crea de forma recursiva.
-2. **Limpieza inicial y programada:** Ejecuta `#cleanOldUploads(24)` al arrancar y programa un intervalo cada **60 minutos** (`.unref()` para no bloquear el cierre de Node.js) que elimina archivos con más de 24 horas de antigüedad.
-
----
-
-## 🔌 Endpoints de la API
-
-Todos los métodos públicos están enlazados (`bind`) en el `constructor` para ser usados directamente como *handlers* de Express.
-
-### 1. Subir archivo de audio (`uploadAudioFile`)
-
-Valida y almacena el archivo de audio en disco.
-
-* **Campo Form-Data:** `audioFile`
-* **Formatos permitidos:** `.mp3`, `.wav`, `.m4a`, `.ogg`, `.webm`, `.flac`, `.aac`, `.mp4` (o cualquier MIME `audio/*`).
-* **Tamaño máximo:** `100 MB`.
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "message": "Audio uploaded successfully",
-    "filename": "1715000000000-123456789.mp3"
-  }
-  ```
-
----
-
-### 2. Transcribir audio (`transcribe`)
-
-Encola el archivo previamente subido, ejecuta WhisperX y devuelve el diálogo formateado junto con el resultado crudo.
-
-* **Body (`application/json`):**
-  ```json
-  {
-    "filename": "1715000000000-123456789.mp3"
-  }
-  ```
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "transcription": "[00:00] SPEAKER_00 : Hola, ¿cómo estás?\n[00:04] SPEAKER_01 : Todo bien, gracias.\n",
-    "raw": {
-      "segments": [ ... ]
-    }
-  }
-  ```
-
----
-
-### 3. Consultar estado (`getStatus`)
-
-Indica qué archivo se está procesando actualmente en la GPU.
-
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "activeFile": "1715000000000-123456789.mp3"
-  }
-  ```
-  *(Devuelve `null` si la GPU está libre).*
-
----
-
-### 4. Cancelar transcripción (`abortTranscription`)
-
-Cancela una tarea en cola o detiene inmediatamente una transcripción en curso y elimina el archivo de audio.
-
-* **Body (`application/json`):**
-  ```json
-  {
-    "filename": "1715000000000-123456789.mp3"
-  }
-  ```
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Transcription aborted."
-  }
-  ```
-
----
-
-## ⚙️ Modos de Ejecución
-
-### Modo Local (Por defecto)
-* Lanza un subproceso con `child_process.spawn` ejecutando `./.venv/bin/python python/transcribe.py <ruta_audio>`.
-* Fuerza `PYTHONIOENCODING=utf8` para evitar problemas de codificación con tildes o caracteres especiales.
-* Extrae el bloque JSON de la salida estándar (`stdout`) ignorando posibles *logs* previos o posteriores de PyTorch/WhisperX.
-
-### Modo FastAPI (`TRANSCRIPTION_MODE=FastAPI`)
-* Envía el archivo mediante `fetch` y `FormData` nativo a `SPARK_WHISPER_URL`.
-* **Timeout:** 5 minutos (`300000 ms`).
-* **Tolerancia a fallos:** Si ocurre un error de red (`EPIPE`, `ECONNREFUSED`, `ECONNRESET`), reintenta automáticamente hasta **3 veces** con una espera de **5 segundos** entre intentos.
-
----
-
-## 🚨 Gestión de Errores y Códigos HTTP
-
-| Código HTTP | Significado | Causa habitual |
-| :---: | :--- | :--- |
-| **`400`** | Bad Request | No se envió archivo, formato no válido, archivo >100 MB o falta `filename` en el body. |
-| **`404`** | Not Found | El archivo no existe en `./uploads` o no hay ningún trabajo activo/encolado con ese nombre. |
-| **`499`** | Client Closed Request | La transcripción fue cancelada por el usuario (`/abort`) o superó el tiempo límite. |
-| **`500`** | Internal Server Error | Error en el script de Python, salida JSON inválida o fallo inesperado. |
-| **`503`** | Service Unavailable | El contenedor FastAPI no responde tras agotar los 3 reintentos (`retryable: true`). |
-
----
-
-## 💻 Ejemplo de Integración con Express
+A continuación se muestra un ejemplo completo de cómo subir un archivo de audio, encolar la transcripción y realizar el bucle de *polling* contra `/status/:jobId` hasta obtener el resultado:
 
 ```javascript
-const express = require('express');
-const ApiAudioScribeController = require('./controllers/ApiAudioScribeController');
+async function transcribeAudio(file, options = {}) {
+  const {
+    baseUrl = 'http://localhost:3000',
+    language = 'es',
+    speaker00 = 'Entrevistador',
+    speaker01 = 'Invitado',
+    pollIntervalMs = 3000
+  } = options;
 
-const app = express();
-app.use(express.json());
+  // 1. Subir el archivo de audio
+  const formData = new FormData();
+  formData.append('audioFile', file);
 
-const audioController = new ApiAudioScribeController();
+  const uploadRes = await fetch(`${baseUrl}/upload-audio`, {
+    method: 'POST',
+    body: formData
+  });
+  if (!uploadRes.ok) throw new Error((await uploadRes.json()).error || 'Error al subir el audio');
+  const { filename } = await uploadRes.json();
 
-app.get('/api/audio/status', audioController.getStatus);
-app.post('/api/audio/upload', audioController.uploadAudioFile);
-app.post('/api/audio/transcribe', audioController.transcribe);
-app.post('/api/audio/abort', audioController.abortTranscription);
+  // 2. Encolar el trabajo de transcripción
+  const startRes = await fetch(`${baseUrl}/transcribe`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename, language, speaker00, speaker01 })
+  });
+  if (!startRes.ok) throw new Error((await startRes.json()).error || 'Error al iniciar el trabajo');
+  const { jobId } = await startRes.json();
 
-app.listen(3000, () => {
-    console.log('Servidor escuchando en http://localhost:3000');
+  // 3. Bucle de polling hasta que finalice, falle o se aborte
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+
+    const statusRes = await fetch(`${baseUrl}/status/${jobId}`);
+    if (!statusRes.ok) throw new Error((await statusRes.json()).error || 'Error al consultar el estado');
+
+    const data = await statusRes.json();
+
+    if (data.status === 'completed') {
+      return {
+        transcription: data.transcription,
+        raw: data.raw
+      };
+    }
+
+    if (data.status === 'failed') {
+      throw new Error(data.error || 'La transcripción ha fallado');
+    }
+
+    if (data.status === 'aborted') {
+      throw new Error('La transcripción fue cancelada');
+    }
+
+    console.log(`Estado: ${data.status} | Posición en cola: ${data.queuePosition}`);
+  }
+}
+
+// Uso con un elemento <input type="file" id="audioInput" />
+document.getElementById('audioInput')?.addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  try {
+    const result = await transcribeAudio(file, { language: 'es' });
+    console.log('Diálogo formateado:\n', result.transcription);
+  } catch (err) {
+    console.error('Error:', err.message);
+  }
 });
-```
-## 📊 Diagramas de Secuencia
-
-### 1. Flujo Completo: Subida y Transcripción
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Cliente
-    participant API as ApiAudioScribeController
-    participant Disco as ./uploads/
-    participant Cola as Cola GPU (#queue)
-    participant Motor as WhisperX (Python / FastAPI)
-
-    Cliente->>API: POST /api/audio/upload (audioFile)
-    API->>Disco: Guarda archivo con nombre único
-    API-->>Cliente: 200 OK { filename: "17150000-audio.mp3" }
-
-    Cliente->>API: POST /api/audio/transcribe { filename }
-    API->>Disco: Verifica que el archivo existe
-    API->>Cola: Encola tarea (#enqueue)
-    activate Cola
-    Cola->>Motor: Ejecuta transcripción (spawn o fetch)
-    activate Motor
-    Motor-->>Cola: Devuelve JSON con segmentos y hablantes
-    deactivate Motor
-    Cola-->>API: Libera GPU (#activeFile = null)
-    deactivate Cola
-
-    API->>API: Formatea diálogo por hablante
-    API->>Disco: Elimina archivo temporal (finally)
-    API-->>Cliente: 200 OK { success: true, transcription, raw }
-```
-
-### 2. Flujo de Cancelación (`abortTranscription`)
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Cliente
-    participant API as ApiAudioScribeController
-    participant Motor as Proceso Activo (Python / Fetch)
-    participant Disco as ./uploads/
-
-    Note over Cliente,Motor: La transcripción está en curso o en cola
-    Cliente->>API: POST /api/audio/abort { filename }
-    API->>API: Marca job.aborted = true
-    API->>Motor: Envía SIGKILL / AbortController.abort()
-    Motor--xAPI: Interrumpe ejecución (Error: ABORTED)
-    API->>Disco: Elimina archivo temporal
-    API-->>Cliente: 200 OK { success: true, message: "Transcription aborted." }
-    API-->>Cliente: (Petición /transcribe original) 499 Client Closed Request
 ```
 
 ---
 
-## 🧪 Ejemplos de Peticiones con `curl`
+## ⚙️ Variables de Entorno
 
-### 1. Subir un archivo de audio
+Crea un archivo `.env` en la raíz del proyecto y define las siguientes variables según el modo que utilices:
+
+| Variable | Obligatoria | Por defecto | Descripción |
+| :--- | :--- | :--- | :--- |
+| `TRANSCRIPTION_MODE` | No | `Local` | Establecer en `FastAPI` para usar el microservicio remoto. Cualquier otro valor ejecutará el script local en Python. |
+| `SPARK_WHISPER_URL` | Si es `FastAPI` | - | URL completa del endpoint de transcripción en FastAPI (ej. `http://localhost:8000/transcribe`). |
+| `SPARK_API_KEY` | Si es `FastAPI` | - | Clave de autenticación enviada en la cabecera `X-API-Key` hacia FastAPI. |
+
+### Requisitos para el Modo Local
+Si `TRANSCRIPTION_MODE` no es `FastAPI`, el controlador requiere:
+* Un entorno virtual de Python en `./.venv/bin/python`.
+* Un script en `python/transcribe.py` que reciba como argumentos posicionales `<audioPath> <language> <speaker00> <speaker01>` e imprima por `stdout` un JSON válido con un array `segments`.
+
+---
+
+## 🚀 Endpoints de la API
+
+### 1. Subir Archivo de Audio
+Sube un archivo de audio al directorio temporal `uploads/` del servidor.
+
+* **Endpoint:** `POST /upload-audio`
+* **Content-Type:** `multipart/form-data`
+* **Campo del formulario:** `audioFile` (Tamaño máximo: **100 MB**)
+* **Formatos permitidos:** `.mp3`, `.wav`, `.m4a`, `.ogg`, `.webm`, `.flac`, `.aac`, `.mp4` (o tipos MIME `audio/*`)
+
+#### Ejemplo de Petición (`cURL`)
 ```bash
-curl -X POST http://localhost:3000/api/audio/upload \
-  -F "audioFile=@/ruta/a/tu/grabacion.mp3"
+curl -X POST http://localhost:3000/upload-audio \
+  -F "audioFile=@/ruta/al/audio.mp3"
 ```
 
-### 2. Iniciar la transcripción
-*(Sustituye el `filename` por el que devolvió el paso anterior)*
+#### Respuestas
+* **200 OK**
+```json
+{
+  "message": "Audio uploaded successfully",
+  "filename": "1767204300123-482910482.mp3"
+}
+```
+* **400 Bad Request:** Formato no válido, archivo superior a 100 MB o campo `audioFile` ausente.
+
+---
+
+### 2. Iniciar Trabajo de Transcripción
+Encola un archivo previamente subido para iniciar su transcripción en segundo plano.
+
+* **Endpoint:** `POST /transcribe`
+* **Content-Type:** `application/json`
+
+#### Cuerpo de la Petición (JSON)
+
+| Parámetro | Tipo | Obligatorio | Por defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `filename` | `string` | **Sí** | - | El nombre de archivo (`filename`) devuelto por `/upload-audio`. |
+| `language` | `string` | No | `"es"` | Código de idioma ISO. Permitidos: `es`, `en`, `de`, `fr`. |
+| `speaker00` | `string` | No | `"SPEAKER_00"` | Etiqueta personalizada para el primer hablante (máx. 50 caracteres). |
+| `speaker01` | `string` | No | `"SPEAKER_01"` | Etiqueta personalizada para el segundo hablante (máx. 50 caracteres). |
+
+#### Ejemplo de Petición (`cURL`)
 ```bash
-curl -X POST http://localhost:3000/api/audio/transcribe \
+curl -X POST http://localhost:3000/transcribe \
   -H "Content-Type: application/json" \
-  -d '{"filename": "1715000000000-123456789.mp3"}'
+  -d '{
+    "filename": "1767204300123-482910482.mp3",
+    "language": "es",
+    "speaker00": "Entrevistador",
+    "speaker01": "Invitado"
+  }'
 ```
 
-### 3. Consultar el estado actual de la GPU
+#### Respuestas
+* **202 Accepted**
+```json
+{
+  "success": true,
+  "jobId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "queued",
+  "queuePosition": 1
+}
+```
+* **400 Bad Request:** Falta el parámetro `filename`.
+* **404 Not Found:** El archivo de audio no existe en el servidor.
+* **429 Too Many Requests:** La cola está llena (máximo 10 trabajos activos/en espera).
+
+---
+
+### 3. Consultar Estado del Trabajo o Cola
+Consulta el progreso de una transcripción específica o el estado general de la cola.
+
+* **Endpoint:** `GET /status/:jobId?` *(también admite `?jobId=...` como parámetro query)*
+
+#### Ejemplo de Petición (Trabajo Específico)
 ```bash
-curl -X GET http://localhost:3000/api/audio/status
+curl http://localhost:3000/status/550e8400-e29b-41d4-a716-446655440000
 ```
 
-### 4. Cancelar una transcripción en curso o en cola
-```bash
-curl -X POST http://localhost:3000/api/audio/abort \
-  -H "Content-Type: application/json" \
-  -d '{"filename": "1715000000000-123456789.mp3"}'
+#### Respuestas
+* **200 OK (En cola / Procesando)**
+```json
+{
+  "jobId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "processing",
+  "queuePosition": 0
+}
 ```
+* **200 OK (Completado)**
+```json
+{
+  "jobId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "completed",
+  "queuePosition": 0,
+  "transcription": "[00:00] Entrevistador : Bienvenido al programa.\n[00:03] Invitado : Muchas gracias por invitarme.\n",
+  "raw": {
+    "segments": [
+      { "start": 0.0, "end": 2.8, "speaker": "SPEAKER_00", "text": "Bienvenido al programa." },
+      { "start": 3.1, "end": 5.0, "speaker": "SPEAKER_01", "text": "Muchas gracias por invitarme." }
+    ]
+  }
+}
+```
+* **200 OK (Fallido)**
+```json
+{
+  "jobId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "failed",
+  "queuePosition": 0,
+  "error": "The transcription service is temporarily unavailable. Please try again.",
+  "retryable": true
+}
+```
+* **200 OK (Estado Global - Sin enviar `jobId`)**
+```json
+{
+  "activeFile": "1767204300123-482910482.mp3",
+  "pendingJobs": 2
+}
+```
+* **404 Not Found:** El `jobId` no existe o ha expirado (TTL: 30 minutos tras finalizar).
+
+---
+
+### 4. Abortar Transcripción
+Cancela un trabajo en cola o detiene inmediatamente una transcripción en curso.
+
+* **Endpoint:** `POST /abort`
+* **Content-Type:** `application/json`
+
+#### Cuerpo de la Petición (JSON)
+Envía `jobId` *(recomendado)* o `filename`:
+```json
+{
+  "jobId": "550e8400-e29b-41d4-a716-446655440000"
+}
+```
+
+#### Respuestas
+* **200 OK**
+```json
+{
+  "success": true,
+  "message": "Transcription aborted."
+}
+```
+* **404 Not Found:** No se encontró ningún trabajo activo o en cola con ese identificador.
